@@ -1,0 +1,122 @@
+# Fork-only check: not meant to be submitted upstream.
+name: Windows UTF-8 config check
+
+on:
+  push:
+    branches: [ci-windows-utf8]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "0"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  windows-utf8:
+    if: github.repository != 'simonw/datasette'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . --group dev
+      - name: Show default encoding
+        run: python -c "import locale, sys; print(locale.getpreferredencoding(False), sys.flags.utf8_mode); assert sys.flags.utf8_mode == 0; assert locale.getpreferredencoding(False).lower() == 'cp1252'"
+      - name: New tests must fail without the fix
+        run: |
+          # HEAD is this CI commit, HEAD~1 the fix, HEAD~2 the upstream base
+          git checkout HEAD~2 -- datasette/
+          set +e
+          python -m pytest -p no:cacheprovider tests/test_utf8_config_files.py -q 2>&1 | tee regression-before.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -eq 1
+          grep -Eq "4 failed" regression-before.txt
+          grep -q "UnicodeDecodeError" regression-before.txt
+          git checkout HEAD -- datasette/
+          git diff --exit-code HEAD -- datasette/
+      - name: New tests must pass with the fix
+        run: python -m pytest -p no:cacheprovider tests/test_utf8_config_files.py
+      - name: Real Windows default encoding, no simulation
+        # PYTHONIOENCODING only affects stdout/stderr, not open()
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, subprocess, sys, tempfile
+          d = pathlib.Path(tempfile.mkdtemp())
+          (d / "metadata.json").write_text(json.dumps({"title": "Café ☃ 데이터"}, ensure_ascii=False), "utf-8")
+          r = subprocess.run([sys.executable, "-m", "datasette", "serve", "--memory", "-m", str(d / "metadata.json"), "--get", "/"], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+          out = r.stdout.decode("utf-8", "replace")
+          print(r.returncode, r.stderr.decode("utf-8", "replace")[-500:])
+          assert r.returncode == 0 and "Café ☃ 데이터" in out
+          PY
+
+  windows-full-suite:
+    # Existing tests: compare failures before and after the fix (info only)
+    if: github.repository != 'simonw/datasette'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . --group dev
+      - name: Full suite with the fix
+        run: |
+          set +e
+          python -m pytest -p no:cacheprovider -n auto -q -rf --ignore=tests/browser --ignore=tests/test_utf8_config_files.py --junitxml=after.xml 2>&1 | tee after.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -eq 0 -o "$rc" -eq 1
+      - name: Full suite without the fix
+        run: |
+          git checkout HEAD~2 -- datasette/
+          set +e
+          python -m pytest -p no:cacheprovider -n auto -q -rf --ignore=tests/browser --ignore=tests/test_utf8_config_files.py --junitxml=before.xml 2>&1 | tee before.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          git checkout HEAD -- datasette/
+          test "$rc" -eq 0 -o "$rc" -eq 1
+      - name: Compare failures
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          def results(path):
+              cases = ET.parse(path).findall(".//testcase")
+              assert cases, f"No test cases recorded in {path}"
+              ids = [(c.get("classname"), c.get("name")) for c in cases]
+              failed = {
+                  (c.get("classname"), c.get("name"))
+                  for c in cases
+                  if c.find("failure") is not None or c.find("error") is not None
+              }
+              return ids, failed
+
+          before_ids, before_failed = results("before.xml")
+          after_ids, after_failed = results("after.xml")
+          assert sorted(before_ids) == sorted(after_ids), "Different tests ran"
+          print(f"before: {len(before_failed)} failed/error; after: {len(after_failed)} failed/error")
+          print("Only after:", sorted(after_failed - before_failed))
+          print("Only before:", sorted(before_failed - after_failed))
+          assert not after_failed - before_failed, "New failures detected"
+          PY
