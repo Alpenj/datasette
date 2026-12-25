@@ -583,11 +583,11 @@ class Datasette:
                 if (config_dir / filename).exists()
             ]
         if config_dir and metadata_files and not metadata:
-            with metadata_files[0].open() as fp:
+            with metadata_files[0].open(encoding="utf-8") as fp:
                 metadata = parse_metadata(fp.read())
 
         if config_dir and config_files and not config:
-            with config_files[0].open() as fp:
+            with config_files[0].open(encoding="utf-8") as fp:
                 config = parse_metadata(fp.read())
 
         # Move any "plugins" and "allow" settings from metadata to config - updates them in place
